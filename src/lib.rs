@@ -1,6 +1,16 @@
 //! Clocked hold reflex.
 //!
 //! A tick is one call to [`Reflex::step`]. The hold window includes the fault tick.
+//!
+//! ```
+//! use clock_step::{run, Inputs, Reflex};
+//!
+//! let trace = [
+//!     Inputs { fault: true, request: true, permit: true },
+//!     Inputs { fault: false, request: true, permit: true },
+//! ];
+//! assert_eq!(run(&Reflex::new(2), &trace), vec![false, false]);
+//! ```
 
 #![forbid(unsafe_code)]
 
