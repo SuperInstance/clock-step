@@ -65,8 +65,11 @@ impl Reflex {
     }
 
     /// Advance one tick. The returned state is the state after this tick.
+    ///
+    /// `tick` uses saturating add. Once it reaches `u32::MAX`, later ticks stay
+    /// at `u32::MAX`. Hold length is unchanged.
     pub fn step(&self, state: State, input: Inputs) -> State {
-        let tick = state.tick + 1;
+        let tick = state.tick.saturating_add(1);
         if input.fault {
             return State {
                 tick,
@@ -89,11 +92,21 @@ impl Reflex {
     }
 }
 
-/// Check that `actuate` is false on every fault tick and for `hold_ticks`
-/// ticks starting at that fault, including the fault tick.
+/// Check that actuation stays off on every fault tick and for `hold_ticks`
+/// ticks starting at that fault, including the fault tick, and that a true
+/// output occurs only when `request` and `permit` are both true.
 ///
-/// `outputs[i]` is the actuation decided for `inputs[i]`.
-pub fn check_hold(hold_ticks: u32, inputs: &[Inputs], outputs: &[bool]) -> Result<(), Counterexample> {
+/// `outputs[i]` is the actuation decided for `inputs[i]`. This function does
+/// not call [`Reflex::step`].
+///
+/// `blocked_until` uses saturating add. When `hold_ticks` is large enough that
+/// the window would pass `u32::MAX`, the window stays open through tick
+/// `u32::MAX`.
+pub fn check_hold(
+    hold_ticks: u32,
+    inputs: &[Inputs],
+    outputs: &[bool],
+) -> Result<(), Counterexample> {
     if inputs.len() != outputs.len() {
         return Err(Counterexample {
             tick: 0,
@@ -102,9 +115,21 @@ pub fn check_hold(hold_ticks: u32, inputs: &[Inputs], outputs: &[bool]) -> Resul
     }
     let mut blocked_until = 0u32;
     for (index, input) in inputs.iter().enumerate() {
-        let tick = (index as u32) + 1;
+        let tick = (index as u32).saturating_add(1);
+        if outputs[index] && !input.request {
+            return Err(Counterexample {
+                tick,
+                reason: "actuate true when request is false".into(),
+            });
+        }
+        if outputs[index] && !input.permit {
+            return Err(Counterexample {
+                tick,
+                reason: "actuate true when permit is false".into(),
+            });
+        }
         if input.fault {
-            blocked_until = tick + hold_ticks.saturating_sub(1);
+            blocked_until = tick.saturating_add(hold_ticks.saturating_sub(1));
         }
         if outputs[index] && tick <= blocked_until {
             return Err(Counterexample {
@@ -120,6 +145,184 @@ pub fn check_hold(hold_ticks: u32, inputs: &[Inputs], outputs: &[bool]) -> Resul
         }
     }
     Ok(())
+}
+
+/// Emit a C step named `{name}_step` for `hold_ticks`.
+///
+/// The emitted function is the step: a fault clears actuation and starts the
+/// window, a remaining hold decrements, and otherwise actuation is
+/// `request && permit`. `tick` saturates at `UINT32_MAX`. The function uses no
+/// heap and no wall clock.
+///
+/// The fragment stays self-contained, including the `{name}_state` typedef, so
+/// callers that already compile it can keep doing that. [`export_c_header`]
+/// emits the matching header for a separate translation unit.
+///
+/// This emitter does not prove the hold property. Recorded outputs still go
+/// through [`check_hold`]. A matching C step does not prove the permit source
+/// or the tick length.
+///
+/// `name` must be a C identifier that is not a C keyword.
+pub fn export_c(name: &str, hold_ticks: u32) -> Result<String, String> {
+    check_c_name(name)?;
+    Ok(c_source(name, hold_ticks))
+}
+
+/// Emit a C header for `{name}_step`.
+///
+/// The header has an include guard, the `{name}_state` struct, and the
+/// `{name}_step` prototype. A header makes the step callable: a second `.c`
+/// file includes the header, the fragment from [`export_c`] is compiled on its
+/// own, and the two objects are linked.
+///
+/// This header does not prove the hold property, the permit source, or the
+/// tick length. Recorded outputs still go through [`check_hold`].
+///
+/// `name` must be a C identifier that is not a C keyword. `hold_ticks` is
+/// recorded in a comment so the header names the same hold as the fragment.
+pub fn export_c_header(name: &str, hold_ticks: u32) -> Result<String, String> {
+    check_c_name(name)?;
+    Ok(c_header(name, hold_ticks))
+}
+
+fn check_c_name(name: &str) -> Result<(), String> {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return Err("name must be a C identifier".into());
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return Err("name must be a C identifier".into());
+    }
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err("name must be a C identifier".into());
+    }
+    if is_c_keyword(name) {
+        return Err("name must be a C identifier".into());
+    }
+    Ok(())
+}
+
+fn is_c_keyword(name: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "_Alignas",
+        "_Alignof",
+        "_Atomic",
+        "_Bool",
+        "_Complex",
+        "_Generic",
+        "_Imaginary",
+        "_Noreturn",
+        "_Static_assert",
+        "_Thread_local",
+        "auto",
+        "break",
+        "case",
+        "char",
+        "const",
+        "continue",
+        "default",
+        "do",
+        "double",
+        "else",
+        "enum",
+        "extern",
+        "float",
+        "for",
+        "goto",
+        "if",
+        "inline",
+        "int",
+        "long",
+        "register",
+        "restrict",
+        "return",
+        "short",
+        "signed",
+        "sizeof",
+        "static",
+        "struct",
+        "switch",
+        "typedef",
+        "union",
+        "unsigned",
+        "void",
+        "volatile",
+        "while",
+    ];
+    KEYWORDS.contains(&name)
+}
+
+fn c_source(name: &str, hold_ticks: u32) -> String {
+    format!(
+        "\
+#include <stdint.h>
+
+typedef struct {{
+    uint32_t tick;
+    uint32_t hold_left;
+    int actuate;
+}} {name}_state;
+
+{name}_state {name}_step({name}_state state, int fault, int request, int permit)
+{{
+    if (state.tick < UINT32_MAX) {{
+        state.tick = state.tick + 1u;
+    }}
+    if (fault) {{
+        state.hold_left = {hold_ticks}u > 0u ? {hold_ticks}u - 1u : 0u;
+        state.actuate = 0;
+        return state;
+    }}
+    if (state.hold_left > 0u) {{
+        state.hold_left = state.hold_left - 1u;
+        state.actuate = 0;
+        return state;
+    }}
+    state.hold_left = 0u;
+    state.actuate = (request && permit) ? 1 : 0;
+    return state;
+}}
+"
+    )
+}
+
+/// Header for the C fragment. The step uses `uint32_t`, so this header
+/// includes `stdint.h` and declares `{name}_state`.
+fn c_header(name: &str, hold_ticks: u32) -> String {
+    let guard = include_guard(name);
+    format!(
+        "\
+#ifndef {guard}
+#define {guard}
+
+#include <stdint.h>
+
+/* hold_ticks = {hold_ticks} */
+
+typedef struct {{
+    uint32_t tick;
+    uint32_t hold_left;
+    int actuate;
+}} {name}_state;
+
+{name}_state {name}_step({name}_state state, int fault, int request, int permit);
+
+#endif /* {guard} */
+"
+    )
+}
+
+/// Include guard that stays a C identifier even when `name` starts with `_`.
+fn include_guard(name: &str) -> String {
+    let leading = name.bytes().take_while(|&b| b == b'_').count();
+    let rest = name[leading..].to_ascii_uppercase();
+    if leading == 0 {
+        format!("CLOCK_STEP_{rest}_H")
+    } else if rest.is_empty() {
+        format!("CLOCK_STEP_{leading}UNDERSCORE_H")
+    } else {
+        format!("CLOCK_STEP_{leading}UNDERSCORE_{rest}_H")
+    }
 }
 
 /// Run a reflex across a trace and return the actuation of each tick.
@@ -170,5 +373,23 @@ mod tests {
         let bad = [false, true, false];
         let err = check_hold(3, &trace, &bad).unwrap_err();
         assert_eq!(err.tick, 2);
+    }
+
+    #[test]
+    fn header_declares_hold_step_with_an_include_guard() {
+        let header = export_c_header("hold", 3).unwrap();
+        assert!(header.contains("#ifndef CLOCK_STEP_HOLD_H"));
+        assert!(header.contains("#define CLOCK_STEP_HOLD_H"));
+        assert!(header.contains("#include <stdint.h>"));
+        assert!(header.contains("} hold_state;"));
+        assert!(header.contains(
+            "hold_state hold_step(hold_state state, int fault, int request, int permit);"
+        ));
+        assert!(export_c_header("1hold", 3).is_err());
+        assert!(export_c_header("int", 3).is_err());
+        let fragment = export_c("hold", 3).unwrap();
+        assert!(fragment.contains("typedef struct"));
+        assert!(fragment.contains("hold_step("));
+        assert!(!fragment.contains("#ifndef"));
     }
 }
