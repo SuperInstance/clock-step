@@ -1,5 +1,7 @@
 # clock-step
 
+[Source](https://github.com/SuperInstance/clock-step) · [API docs](https://docs.rs/clock-step) · [crates.io](https://crates.io/crates/clock-step)
+
 `clock-step` is a synchronous hold. Each call to `Reflex::step` is one tick. A tick is whatever the caller supplies. The crate has no wall clock, no Prolog terms, and no hardware pins.
 
 ## Install
@@ -91,6 +93,12 @@ The C emitter does not prove the hold property by itself. `check_hold` remains t
 3. Pass the same inputs and the recorded outputs to `check_hold`.
 4. On `Err`, report `tick` and `reason`. Tick numbers start at 1.
 5. Read [docs/guide.md](docs/guide.md) and [docs/agents.md](docs/agents.md).
+
+## Related crates
+
+- [`frozen-guard`](https://crates.io/crates/frozen-guard): a source for `permit`, checked on every input
+- [`closed-kb`](https://crates.io/crates/closed-kb): a source for `permit`, from facts and rules
+- [`const-export`](https://crates.io/crates/const-export): also emits a C fragment with a header
 
 ## License
 
