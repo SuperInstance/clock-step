@@ -38,3 +38,7 @@
 ## Out of scope
 
 Wall-clock time, pin I/O, and policy checking.
+
+## Does not prove
+
+A passing hold check does not prove that `permit` was the right policy, or that the tick was short enough for a real actuator. A matching C step does not prove the permit source or the tick length.
